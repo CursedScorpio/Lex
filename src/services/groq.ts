@@ -1,12 +1,16 @@
 /**
  * Groq LLM Service
  * Uses Llama 3.3 70B for fast, cost-efficient responses
+ * Also provides Whisper-Large-V3 for accurate Arabic/Darija transcription
  */
 
 import Groq from 'groq-sdk';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { LLMResponse, Message, MemoryFact } from '../types';
+import * as fs from 'fs';
+import * as path from 'path';
+import { Buffer } from 'buffer';
 
 const log = logger.withContext('Groq');
 
@@ -28,7 +32,7 @@ export class GroqService {
   constructor() {
     this.config = {
       apiKey: config.apiKeys.groq,
-      model: 'llama-3.3-70b-versatile',
+      model: config.llm.model,
       maxTokens: 150, // Keep responses brief for voice
       temperature: 0.7,
     };
@@ -50,7 +54,7 @@ export class GroqService {
 
     try {
       // Build system prompt with context
-      const systemPrompt = this.buildSystemPrompt(memoryFacts, userLanguage);
+      const systemPrompt = this.buildSystemPrompt(memoryFacts);
 
       // Build message history
       const messages: Groq.Chat.ChatCompletionMessageParam[] = [
@@ -103,13 +107,12 @@ export class GroqService {
   async* generateStreamingResponse(
     userMessage: string,
     conversationHistory: Message[],
-    memoryFacts: MemoryFact[] = [],
-    userLanguage: string = 'en'
+    memoryFacts: MemoryFact[] = []
   ): AsyncGenerator<string, void, unknown> {
     const startTime = Date.now();
 
     try {
-      const systemPrompt = this.buildSystemPrompt(memoryFacts, userLanguage);
+      const systemPrompt = this.buildSystemPrompt(memoryFacts);
       const messages: Groq.Chat.ChatCompletionMessageParam[] = [
         { role: 'system', content: systemPrompt },
         ...this.formatConversationHistory(conversationHistory),
@@ -182,16 +185,11 @@ export class GroqService {
   /**
    * Build system prompt with context injection
    */
-  private buildSystemPrompt(memoryFacts: MemoryFact[], language: string): string {
+  private buildSystemPrompt(memoryFacts: MemoryFact[]): string {
     const botName = config.bot.name;
     
-    let prompt = `You are ${botName}, a helpful AI assistant in a voice chat. You communicate naturally and conversationally.
-
-IMPORTANT INSTRUCTIONS:
-- Keep responses BRIEF (1-2 sentences max) since this is voice chat
-- Reply in ${language === 'multi' ? 'the same language as the user' : language}
-- Be conversational and friendly
-- If you don't know something, say so briefly`;
+    // Use configurable system prompt
+    let prompt = config.llm.systemPrompt.replace('{{botName}}', botName);
 
     // Inject memory context if available
     if (memoryFacts.length > 0) {
@@ -267,6 +265,63 @@ Example output:
     } catch (error) {
       log.error('Failed to extract facts', error);
       return [];
+    }
+  }
+
+  /**
+   * Transcribe audio using Whisper-Large-V3
+   * Handles Moroccan Darija, Arabizi, and multilingual audio
+   */
+  async transcribe(
+    audioBuffer: Buffer
+  ): Promise<{ text: string; language: string }> {
+    const startTime = Date.now();
+
+    try {
+      log.debug('Transcribing audio with Whisper', {
+        bufferSize: audioBuffer.length,
+        model: config.whisper.model,
+        language: config.whisper.language,
+      });
+
+      // Create temporary file for Whisper (it requires a file, not buffer)
+      const tempDir = '/tmp';
+      const tempFile = path.join(tempDir, `whisper-${Date.now()}.wav`);
+      
+      fs.writeFileSync(tempFile, audioBuffer);
+
+      try {
+        const transcription = await this.client.audio.transcriptions.create({
+          file: fs.createReadStream(tempFile),
+          model: config.whisper.model as any,
+          language: config.whisper.language,
+          response_format: 'json',
+          temperature: 0.0, // Deterministic for accuracy
+        });
+
+        const latencyMs = Date.now() - startTime;
+
+        log.info('Whisper transcription complete', {
+          text: transcription.text.substring(0, 100),
+          language: config.whisper.language,
+          latencyMs,
+        });
+
+        return {
+          text: transcription.text,
+          language: config.whisper.language,
+        };
+      } finally {
+        // Clean up temp file
+        try {
+          fs.unlinkSync(tempFile);
+        } catch (err) {
+          log.debug('Failed to delete temp file', { tempFile });
+        }
+      }
+    } catch (error) {
+      log.error('Whisper transcription failed', error);
+      throw error;
     }
   }
 

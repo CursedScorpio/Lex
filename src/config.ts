@@ -67,22 +67,31 @@ export function loadConfig(): BotConfig {
       clientId: requireEnv('DISCORD_CLIENT_ID'),
     },
     bot: {
-      name: getEnv('BOT_NAME', 'Echo'),
+      name: getEnv('BOT_NAME', 'Lex'),
       prefix: getEnv('BOT_PREFIX', '!'),
-      language: getEnv('BOT_LANGUAGE', 'moroccan'),
-      voiceId: getEnv('BOT_VOICE_ID', '248be419-c632-4f23-adf1-5ac0e3e03c69'),
+      language: getEnv('BOT_LANGUAGE', 'english'),
     },
     apiKeys: {
-      deepgram: requireEnv('DEEPGRAM_API_KEY'),
       groq: requireEnv('GROQ_API_KEY'),
       cartesia: requireEnv('CARTESIA_API_KEY'),
     },
+    tts: {
+      modelId: getEnv('CARTESIA_MODEL_ID', 'sonic-english'),
+      voiceId: getEnv('CARTESIA_VOICE_ID', 'a0e99841-438c-4a64-b679-ae501e7d6091'),
+      sampleRate: getNumericEnv('CARTESIA_SAMPLE_RATE', 24000),
+      language: getEnv('CARTESIA_LANGUAGE', 'en'),
+    },
+    whisper: {
+      model: getEnv('WHISPER_MODEL', 'whisper-large-v3'),
+      language: getEnv('WHISPER_LANGUAGE', 'en'),
+    },
+    llm: {
+      model: getEnv('LLM_MODEL', 'llama-3.3-70b-versatile'),
+      systemPrompt: getEnv('LLM_SYSTEM_PROMPT', 'You are a helpful and friendly voice assistant. Be concise and conversational.'),
+    },
     audio: {
-      vadThreshold: getNumericEnv('VAD_THRESHOLD', 0.5),
-      silenceDurationMs: getNumericEnv('SILENCE_DURATION_MS', 3000),
-      maxBufferMs: getNumericEnv('MAX_AUDIO_BUFFER_MS', 500),
-      deepgramEncoding: getEnv('DEEPGRAM_ENCODING', 'linear16'),
-      deepgramSampleRate: getNumericEnv('DEEPGRAM_SAMPLE_RATE', 16000),
+      silenceThresholdMs: getNumericEnv('VAD_SILENCE_THRESHOLD_MS', 2500),
+      minAudioLengthMs: getNumericEnv('VAD_MIN_AUDIO_LENGTH_MS', 800),
     },
     memory: {
       topK: getNumericEnv('MEMORY_TOP_K', 3),
@@ -112,19 +121,18 @@ export function loadConfig(): BotConfig {
  * Validate configuration values
  */
 function validateConfig(config: BotConfig): void {
-  // Validate VAD threshold (0-1)
-  if (config.audio.vadThreshold < 0 || config.audio.vadThreshold > 1) {
-    throw new Error('VAD_THRESHOLD must be between 0 and 1');
-  }
-
   // Validate memory score threshold (0-1)
   if (config.memory.minScore < 0 || config.memory.minScore > 1) {
     throw new Error('MEMORY_MIN_SCORE must be between 0 and 1');
   }
 
   // Validate positive numbers
-  if (config.audio.silenceDurationMs <= 0) {
-    throw new Error('SILENCE_DURATION_MS must be positive');
+  if (config.audio.silenceThresholdMs <= 0) {
+    throw new Error('VAD_SILENCE_THRESHOLD_MS must be positive');
+  }
+
+  if (config.audio.minAudioLengthMs <= 0) {
+    throw new Error('VAD_MIN_AUDIO_LENGTH_MS must be positive');
   }
 
   if (config.memory.topK <= 0) {
@@ -133,6 +141,12 @@ function validateConfig(config: BotConfig): void {
 
   if (config.memory.maxConversationHistory <= 0) {
     throw new Error('MAX_CONVERSATION_HISTORY must be positive');
+  }
+
+  // Validate sample rate
+  const validSampleRates = [8000, 16000, 22050, 24000, 44100, 48000];
+  if (!validSampleRates.includes(config.tts.sampleRate)) {
+    throw new Error(`CARTESIA_SAMPLE_RATE must be one of: ${validSampleRates.join(', ')}`);
   }
 
   // Validate log level

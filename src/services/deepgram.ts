@@ -37,8 +37,8 @@ export class DeepgramService extends EventEmitter {
     
     this.config = {
       apiKey: config.apiKeys.deepgram,
-      model: 'nova-2', // Opus-compatible model
-      language: '', // NO LANGUAGE - prevents 400 errors, uses auto-detect
+      model: 'nova-2', // Nova-2 with auto-detect (handles all languages including Arabic)
+      language: '', // Empty = auto-detect (nova-2 is smart enough for Darija)
       smartFormat: true,
       interimResults: true, // Critical for responsiveness
       encoding: 'opus' as 'linear16', // Native Opus from Discord
@@ -70,6 +70,8 @@ export class DeepgramService extends EventEmitter {
       });
 
       // Create live transcription connection with OPUS (native Discord format)
+      // Using minimal config - nova-2 will transcribe phonetically (English transcription)
+      // Llama 3 system prompt handles Darija/Arabizi interpretation
       const connection = this.client.listen.live({
         model: 'nova-2',
         smart_format: true,
@@ -85,7 +87,8 @@ export class DeepgramService extends EventEmitter {
       });
 
       log.info(`Created Deepgram connection for ${username}`, {
-        model: 'nova-2',
+        model: 'nova-2 (phonetic English)',
+        strategy: 'Phonetic transcription → Llama interprets Darija',
         encoding: 'opus (native Discord format - ZERO TRANSCODING)',
         sampleRate: 48000,
         channels: 2,
@@ -154,6 +157,22 @@ export class DeepgramService extends EventEmitter {
       connection.on(LiveTranscriptionEvents.Open, () => {
         log.info(`Transcription connection opened for ${username} (${userId})`);
         log.info(`Transcript handler registered, waiting for speech data...`);
+      });
+
+      connection.on(LiveTranscriptionEvents.Error, async (error: any) => {
+        log.error(`Deepgram connection error for ${username}`, {
+          error: error.message || error,
+          code: error.code,
+        });
+        
+        // If 400 error (likely invalid model/language combo), suggest fallback
+        if (error.message?.includes('400') || error.message?.includes('Bad Request')) {
+          log.warn('⚠️  Deepgram Error 400: Arabic may not be supported with this model/tier');
+          log.warn('💡 Fallback suggestion: Use model="nova-2" with language="en" (auto-detect)');
+          log.warn('💡 Or upgrade Deepgram plan to access Enhanced tier with Arabic');
+        }
+        
+        if (keepaliveInterval) clearInterval(keepaliveInterval);
       });
 
       connection.on(LiveTranscriptionEvents.Transcript, (data) => {

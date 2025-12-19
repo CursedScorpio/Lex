@@ -3,11 +3,11 @@
  * Main orchestration and Discord client setup
  */
 
-import { Client, GatewayIntentBits, VoiceChannel, REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { Client, GatewayIntentBits, VoiceChannel } from 'discord.js';
 import { config } from './config';
 import { logger } from './utils/logger';
 import { voiceManager } from './core/voiceConnection';
-import { deepgramService } from './services/deepgram';
+import { streamManager } from './core/streamManager';
 import { groqService } from './services/groq';
 import { cartesiaService } from './services/cartesia';
 import { conversationHistory } from './memory/shortTerm';
@@ -71,55 +71,85 @@ class SmartSentinelBot {
       }
     });
 
-    // Setup transcription handler
-    deepgramService.on('transcription', async (result: TranscriptionResult) => {
+    // Setup transcription handler (from streamManager, not deepgramService)
+    streamManager.on('transcription', async (result: TranscriptionResult) => {
       await this.handleTranscription(result);
+    });
+
+    // Setup speech detection event handlers
+    streamManager.on('speechStart', ({ userId, username }) => {
+      log.info(`🎤 SPEECH START: ${username}`);
+    });
+
+    streamManager.on('speechEnd', ({ userId, username }) => {
+      log.info(`🔇 SPEECH END: ${username}`);
+    });
+
+    // Add message command listener for simple text commands
+    this.client.on('messageCreate', async (message) => {
+      if (message.author.bot) return;
+      
+      const prefix = config.bot.prefix;
+      if (!message.content.startsWith(prefix)) return;
+
+      const args = message.content.slice(prefix.length).trim().split(/ +/);
+      const command = args.shift()?.toLowerCase();
+
+      if (command === 'join') {
+        const member = message.member;
+        const voiceChannel = member?.voice?.channel as VoiceChannel;
+
+        if (!voiceChannel) {
+          await message.reply('❌ You need to be in a voice channel!');
+          return;
+        }
+
+        try {
+          await voiceManager.joinChannel(voiceChannel);
+          await message.reply(`✅ Joined **${voiceChannel.name}**! Start speaking.`);
+          
+          // Send greeting after delay
+          setTimeout(async () => {
+            try {
+              const greeting = config.bot.language === 'english' 
+                ? `Hello! I'm ${config.bot.name}. I'm ready to chat!`
+                : `Hello! I'm ${config.bot.name}.`;
+              
+              log.info('Sending greeting (after 6s delay)', { language: config.bot.language });
+              const ttsOutput = await cartesiaService.generateSpeech(greeting);
+              await voiceManager.playAudio(voiceChannel.guild.id, ttsOutput.audioStream);
+            } catch (error) {
+              log.error('Failed to send greeting', error);
+            }
+          }, 6000);
+        } catch (error) {
+          log.error('Failed to join channel', error);
+          await message.reply('❌ Failed to join voice channel.');
+        }
+      } else if (command === 'leave') {
+        try {
+          await voiceManager.leaveChannel(message.guild!.id);
+          await message.reply('👋 Left voice channel.');
+        } catch (error) {
+          await message.reply('❌ Not in a voice channel.');
+        }
+      }
     });
   }
 
   /**
-   * Register slash commands
+   * Register slash commands (DISABLED - using voice commands only)
    */
   private async registerCommands(): Promise<void> {
-    const commands = [
-      new SlashCommandBuilder()
-        .setName('join')
-        .setDescription('Join your voice channel'),
-      
-      new SlashCommandBuilder()
-        .setName('leave')
-        .setDescription('Leave the voice channel'),
-      
-      new SlashCommandBuilder()
-        .setName('forget')
-        .setDescription('Clear your memory from the bot'),
-      
-      new SlashCommandBuilder()
-        .setName('stats')
-        .setDescription('Show bot performance statistics'),
-    ].map(command => command.toJSON());
-
-    const rest = new REST({ version: '10' }).setToken(config.discord.token);
-
-    try {
-      log.info('Registering slash commands...');
-      
-      await rest.put(
-        Routes.applicationCommands(config.discord.clientId),
-        { body: commands }
-      );
-
-      log.info('Slash commands registered successfully');
-    } catch (error) {
-      log.error('Failed to register commands', error);
-    }
+    // Slash commands disabled - bot uses voice commands only
+    log.info('Slash commands disabled (voice-only mode)');
   }
 
   /**
-   * Handle slash commands
+   * Handle slash commands (DISABLED)
    */
   private async handleCommand(interaction: any): Promise<void> {
-    const { commandName, guildId, member } = interaction;
+    const { commandName } = interaction;
 
     switch (commandName) {
       case 'join':
@@ -381,8 +411,8 @@ class SmartSentinelBot {
       // Leave all voice channels
       await voiceManager.leaveAll();
 
-      // Close Deepgram connections
-      await deepgramService.closeAll();
+      // Close all stream pipelines
+      await streamManager.closeAll();
 
       // Destroy Discord client
       this.client.destroy();

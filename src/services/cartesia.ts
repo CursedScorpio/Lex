@@ -57,13 +57,13 @@ export class CartesiaService {
   constructor() {
     this.config = {
       apiKey: config.apiKeys.cartesia,
-      model: 'sonic-english',
-      voice: 'a0e99841-438c-4a64-b679-ae501e7d6091', // Default voice ID (can be customized)
-      language: 'en',
+      model: config.tts.modelId,
+      voice: config.tts.voiceId,
+      language: config.tts.language,
       outputFormat: {
         container: 'raw',
         encoding: 'pcm_s16le',
-        sampleRate: 48000, // Match Discord's sample rate
+        sampleRate: config.tts.sampleRate,
       },
     };
 
@@ -114,20 +114,16 @@ export class CartesiaService {
    * Generate speech from text (STREAMING MODE for instant playback)
    */
   async generateSpeech(
-    text: string,
-    language: string = 'en'
+    text: string
   ): Promise<TTSOutput> {
     const startTime = Date.now();
 
     try {
-      log.debug('Generating speech (streaming mode)', { text, language });
-
-      // Select appropriate model based on language
-      const model = this.selectModel(language);
+      log.debug('Generating speech', { text, model: this.config.model });
 
       // Create WebSocket connection for streaming
       const response = await this.client.tts.bytes({
-        model_id: model,
+        model_id: this.config.model,
         voice: {
           mode: 'id',
           id: this.config.voice,
@@ -138,47 +134,61 @@ export class CartesiaService {
           encoding: this.config.outputFormat.encoding as any,
           sample_rate: this.config.outputFormat.sampleRate,
         },
-        language: this.mapLanguageCode(language),
+        language: this.config.language,
       });
 
-      // FIX #4: STREAMING MODE - Return stream immediately, pipe chunks as they arrive
+      // BUFFERED MODE - Collect all audio first for reliable playback
+      let audioBuffer: Buffer;
+      
+      if (response instanceof ArrayBuffer) {
+        // Simple ArrayBuffer - convert directly
+        audioBuffer = Buffer.from(response);
+        
+        // ERROR TRAP: Detect JSON error responses
+        if (audioBuffer.length < 1000) {
+          log.error('[Cartesia] ERROR RESPONSE (too small, likely JSON error):', {
+            size: audioBuffer.length,
+            content: audioBuffer.toString(),
+          });
+          throw new Error(`Cartesia returned invalid audio (${audioBuffer.length} bytes)`);
+        }
+      } else if (typeof response === 'object' && Symbol.asyncIterator in response) {
+        // Async iterable - collect ALL chunks first
+        const chunks: Buffer[] = [];
+        for await (const chunk of response as AsyncIterable<any>) {
+          chunks.push(Buffer.from(chunk));
+        }
+        audioBuffer = Buffer.concat(chunks);
+        log.debug('Audio buffered', { chunks: chunks.length, totalBytes: audioBuffer.length });
+        
+        // ERROR TRAP: Detect JSON error responses
+        if (audioBuffer.length < 1000) {
+          log.error('[Cartesia] ERROR RESPONSE (too small, likely JSON error):', {
+            size: audioBuffer.length,
+            content: audioBuffer.toString(),
+          });
+          throw new Error(`Cartesia returned invalid audio (${audioBuffer.length} bytes)`);
+        }
+      } else {
+        // Fallback for unknown type
+        audioBuffer = Buffer.from(response as any);
+      }
+
+      // Create streams from complete buffer
       const monoStream = new PassThrough();
       const audioStream = monoStream.pipe(monoToStereo());
       
-      // Start background streaming process (non-blocking)
-      (async () => {
-        try {
-          // Handle response - in v1.3+ bytes() returns ArrayBuffer directly
-          if (response instanceof ArrayBuffer) {
-            monoStream.write(Buffer.from(response));
-            monoStream.end();
-          } else if (typeof response === 'object' && Symbol.asyncIterator in response) {
-            // STREAMING: Write chunks as they arrive (instant playback!)
-            let totalBytes = 0;
-            for await (const chunk of response as any) {
-              const buffer = Buffer.from(chunk);
-              monoStream.write(buffer);
-              totalBytes += buffer.length;
-            }
-            monoStream.end();
-            log.debug('Streaming complete', { totalBytes });
-          } else {
-            // Assume it's a buffer or similar
-            monoStream.write(Buffer.from(response as any));
-            monoStream.end();
-          }
-        } catch (error) {
-          log.error('Error streaming TTS audio', error);
-          monoStream.destroy(error as Error);
-        }
-      })();
+      // Write complete buffer and close
+      monoStream.write(audioBuffer);
+      monoStream.end();
 
       const latencyMs = Date.now() - startTime;
 
-      log.info('Speech stream ready (streaming mode)', {
+      log.info('Speech generated (buffered)', {
         latencyMs,
         textLength: text.length,
-        format: 'pcm_s16le stereo',
+        format: 'pcm_s16le stereo 24kHz',
+        bufferSize: audioBuffer.length,
       });
 
       return {
@@ -197,11 +207,10 @@ export class CartesiaService {
    * Generate speech as Opus stream (Discord-compatible)
    */
   async generateSpeechOpus(
-    text: string,
-    language: string = 'en'
+    text: string
   ): Promise<Readable> {
     try {
-      const ttsOutput = await this.generateSpeech(text, language);
+      const ttsOutput = await this.generateSpeech(text);
       
       // Convert PCM to Opus for Discord
       const encoder = new prism.opus.Encoder({
@@ -270,23 +279,29 @@ export class CartesiaService {
    * Select appropriate model based on language
    */
   private selectModel(language: string): string {
-    // Moroccan/Arabic uses multilingual model
+    // Sonic-3 (2025-10-27) supports 42 languages including Arabic
+    // Use this for Moroccan/Arabic content
     if (language === 'moroccan' || language === 'arabic' || language === 'ar') {
-      return 'sonic-multilingual';
+      return 'sonic-3-2025-10-27';
     }
-    // Cartesia supports sonic-english and sonic-multilingual
+    // English can use sonic-english or sonic-3
     if (language === 'en' || language === 'english') {
       return 'sonic-english';
     }
-    return 'sonic-multilingual';
+    // Default to Sonic-3 for multilingual support
+    return 'sonic-3-2025-10-27';
   }
 
   /**
    * Map language codes to Cartesia format
    */
   private mapLanguageCode(language: string): string {
-    // Map Moroccan to Arabic
+    // Map Moroccan to Arabic (ar is supported by Sonic-3)
     if (language === 'moroccan') {
+      return 'ar';
+    }
+    // For Arabic/Moroccan, use 'ar' language code
+    if (language === 'arabic') {
       return 'ar';
     }
     

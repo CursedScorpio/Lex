@@ -16,10 +16,11 @@ import {
 } from '@discordjs/voice';
 import { VoiceChannel } from 'discord.js';
 import { EventEmitter } from 'events';
+import { Readable } from 'stream';
+import prism from 'prism-media';
 import { VoiceState as VoiceStateType } from '../types';
 import { streamManager } from './streamManager';
 import { logger } from '../utils/logger';
-import { Readable } from 'stream';
 
 const log = logger.withContext('VoiceManager');
 
@@ -320,14 +321,63 @@ export class VoiceManager extends EventEmitter {
     }
 
     try {
-      const resource = createAudioResource(audioStream, {
-        inputType: StreamType.Raw, // Force Raw PCM format (48kHz 16-bit stereo from Cartesia)
+      // OPUS FIX: Direct 24kHz PCM -> Opus encoding (no FFmpeg needed)
+      // Cartesia outputs 24kHz stereo PCM
+      // Opus encoder handles the encoding + pacing naturally
+      // This fixes the timing issue without complex FFmpeg piping
+      
+      // Collect buffer from stream
+      const chunks: Buffer[] = [];
+      for await (const chunk of audioStream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const audioBuffer = Buffer.concat(chunks);
+
+      log.debug('Collected audio buffer', {
+        size: audioBuffer.length,
+        estimatedDuration: Math.round((audioBuffer.length / (24000 * 2 * 2)) * 1000),
       });
+
+      // Create Opus encoder directly (24kHz - Sonic-3 native rate)
+      const opusEncoder = new prism.opus.Encoder({
+        rate: 24000,          // Match Cartesia Sonic-3 native rate
+        channels: 2,
+        frameSize: 480,       // 20ms frames at 24kHz
+      });
+
+      // Add error handler
+      opusEncoder.on('error', (err) => {
+        log.error('Opus encoder error', { error: err.message, guildId });
+      });
+
+      const pcmStream = Readable.from(audioBuffer);
+      const encodedStream = pcmStream.pipe(opusEncoder);
+
+      // Add error handler for encoded stream
+      encodedStream.on('error', (err) => {
+        log.error('Encoded stream error', { error: err.message, guildId });
+      });
+
+      const resource = createAudioResource(encodedStream, {
+        inputType: StreamType.Opus, // Opus-encoded (paced by encoder)
+        metadata: {
+          title: 'Bot Response',
+        },
+        inlineVolume: true,
+      });
+
+      // Set volume to max
+      if (resource.volume) {
+        resource.volume.setVolume(1.0);
+      }
 
       log.info('Created audio resource', {
         guildId,
-        inputType: 'Raw',
+        inputType: 'Opus',
         hasVolume: resource.volume !== undefined,
+        volume: resource.volume?.volume,
+        bufferSize: audioBuffer.length,
+        encoding: '24kHz stereo Opus',
       });
 
       this.audioPlayer.play(resource);

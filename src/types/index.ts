@@ -109,19 +109,28 @@ export interface BotConfig {
     name: string;
     prefix: string;
     language: string;
-    voiceId: string;
   };
   apiKeys: {
-    deepgram: string;
     groq: string;
     cartesia: string;
   };
+  tts: {
+    modelId: string;
+    voiceId: string;
+    sampleRate: number;
+    language: string;
+  };
+  whisper: {
+    model: string;
+    language: string;
+  };
+  llm: {
+    model: string;
+    systemPrompt: string;
+  };
   audio: {
-    vadThreshold: number;
-    silenceDurationMs: number;
-    maxBufferMs: number;
-    deepgramEncoding: string;
-    deepgramSampleRate: number;
+    silenceThresholdMs: number;
+    minAudioLengthMs: number;
   };
   memory: {
     topK: number;
