@@ -37,13 +37,13 @@ export class DeepgramService extends EventEmitter {
     
     this.config = {
       apiKey: config.apiKeys.deepgram,
-      model: 'nova-3',
-      language: 'multi', // Auto-detect language
+      model: 'nova-2', // Opus-compatible model
+      language: '', // NO LANGUAGE - prevents 400 errors, uses auto-detect
       smartFormat: true,
-      interimResults: false, // Only get final results to reduce noise
-      encoding: config.audio.deepgramEncoding as 'linear16',
-      sampleRate: config.audio.deepgramSampleRate,
-      channels: 1, // Mono
+      interimResults: true, // Critical for responsiveness
+      encoding: 'opus' as 'linear16', // Native Opus from Discord
+      sampleRate: 48000, // Discord's native rate
+      channels: 2, // Stereo from Discord
     };
 
     this.client = createClient(this.config.apiKey);
@@ -64,43 +64,115 @@ export class DeepgramService extends EventEmitter {
         await this.closeUserTranscription(userId);
       }
 
-      // Create live transcription connection
+      log.debug(`Creating transcription for ${username}`, {
+        isReadable: audioStream.readable !== undefined,
+        isPaused: audioStream.isPaused ? audioStream.isPaused() : 'unknown',
+      });
+
+      // Create live transcription connection with OPUS (native Discord format)
       const connection = this.client.listen.live({
-        model: this.config.model,
-        language: this.config.language,
-        smart_format: this.config.smartFormat,
-        interim_results: this.config.interimResults,
-        encoding: this.config.encoding,
-        sample_rate: this.config.sampleRate,
-        channels: this.config.channels,
+        model: 'nova-2',
+        smart_format: true,
+        interim_results: true,
+        encoding: 'opus', // Native Opus - no transcoding needed!
+        sample_rate: 48000, // Discord native
+        channels: 2, // Stereo
         punctuate: true,
-        utterance_end_ms: 1000, // End utterance after 1s of silence
+        utterance_end_ms: 3000, // Wait 3s for utterance end (increased from 2s)
+        vad_events: true,
+        endpointing: 400, // Milliseconds of silence before finalizing
+        no_delay: true, // Reduce latency
+      });
+
+      log.info(`Created Deepgram connection for ${username}`, {
+        model: 'nova-2',
+        encoding: 'opus (native Discord format - ZERO TRANSCODING)',
+        sampleRate: 48000,
+        channels: 2,
+        vadEnabled: true,
+      });
+
+      let chunkCount = 0;
+      let totalBytes = 0;
+      let firstChunkReceived = false;
+      let keepaliveInterval: NodeJS.Timeout | null = null;
+
+      // Keepalive to prevent connection closure during silence
+      // Deepgram closes after ~10-15 seconds of no data
+      keepaliveInterval = setInterval(() => {
+        const readyState = connection.getReadyState();
+        if (readyState === 1) {
+          // Send empty keepalive by calling keepAlive if available
+          try {
+            connection.keepAlive();
+            log.debug(`Sent keepalive for ${username}`);
+          } catch (error) {
+            // keepAlive might not be available, ignore
+          }
+        }
+      }, 5000); // Every 5 seconds
+
+      // Set up DIRECT audio forwarding (Opus packets go straight through)
+      audioStream.on('data', (chunk: Buffer) => {
+        if (!firstChunkReceived) {
+          log.info(`First Opus packet for ${username}`, {
+            bytes: chunk.length,
+            format: 'Opus (native)',
+          });
+          firstChunkReceived = true;
+        }
+        
+        const readyState = connection.getReadyState();
+        if (readyState === 1) { // OPEN
+          // Send Opus packet directly - convert Buffer to ArrayBuffer for Deepgram SDK
+          const arrayBuffer = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength);
+          connection.send(arrayBuffer);
+          chunkCount++;
+          totalBytes += chunk.length;
+          
+          if (chunkCount % 50 === 0) {
+            log.info(`Sent ${chunkCount} Opus packets (${totalBytes} bytes) for ${username}`);
+          }
+        } else if (chunkCount === 0) {
+          log.warn(`Received audio but Deepgram not ready (state: ${readyState}) for ${username}`);
+        }
+      });
+
+      audioStream.on('end', () => {
+        log.info(`Opus stream ended for ${username} - sent ${chunkCount} packets (${totalBytes} bytes total)`);
+        if (keepaliveInterval) clearInterval(keepaliveInterval);
+        connection.finish();
+      });
+
+      audioStream.on('error', (error) => {
+        log.error(`Audio stream error for ${username}`, error);
+        if (keepaliveInterval) clearInterval(keepaliveInterval);
+        connection.finish();
       });
 
       // Handle transcription events
       connection.on(LiveTranscriptionEvents.Open, () => {
         log.info(`Transcription connection opened for ${username} (${userId})`);
-        
-        // Pipe audio stream to Deepgram
-        audioStream.on('data', (chunk: Buffer) => {
-          if (connection.getReadyState() === 1) { // OPEN
-            connection.send(chunk);
-          }
-        });
-
-        audioStream.on('end', () => {
-          log.debug(`Audio stream ended for ${username}`);
-          connection.finish();
-        });
-
-        audioStream.on('error', (error) => {
-          log.error(`Audio stream error for ${username}`, error);
-          connection.finish();
-        });
+        log.info(`Transcript handler registered, waiting for speech data...`);
       });
 
       connection.on(LiveTranscriptionEvents.Transcript, (data) => {
         const transcript = data.channel?.alternatives?.[0];
+        const transcriptText = transcript?.transcript || '';
+        
+        log.info(`${data.is_final ? '✅ FINAL' : '⏳ INTERIM'} TRANSCRIPT for ${username}`, {
+          text: transcriptText || '(empty)',
+          isFinal: data.is_final,
+          confidence: transcript?.confidence || 0,
+          duration: data.duration,
+          hasWords: (transcript?.words?.length || 0) > 0,
+        });
+        
+        log.debug(`Raw transcript data for ${username}`, {
+          hasTranscript: !!transcript?.transcript,
+          isFinal: data.is_final,
+          text: transcript?.transcript?.substring(0, 50),
+        });
         
         if (transcript && transcript.transcript) {
           const result: TranscriptionResult = {
@@ -113,12 +185,13 @@ export class DeepgramService extends EventEmitter {
             isFinal: data.is_final || false,
           };
 
-          // Only emit final transcripts
-          if (result.isFinal && result.text.length > 0) {
-            log.debug(`Transcription for ${username}`, {
+          // Emit both interim and final transcripts
+          if (result.text.length > 0) {
+            log.info(`Transcription for ${username}`, {
               text: result.text,
               language: result.language,
               confidence: result.confidence.toFixed(2),
+              isFinal: result.isFinal,
             });
             
             this.emit('transcription', result);
@@ -131,12 +204,24 @@ export class DeepgramService extends EventEmitter {
         this.emit('error', { userId, username, error });
       });
 
-      connection.on(LiveTranscriptionEvents.Warning, (warning) => {
-        log.warn(`Deepgram warning for ${username}`, warning);
+      connection.on(LiveTranscriptionEvents.Metadata, (metadata) => {
+        log.info(`Deepgram metadata for ${username}`, {
+          hasMetadata: !!metadata,
+          data: JSON.stringify(metadata).substring(0, 300),
+        });
+      });
+
+      connection.on(LiveTranscriptionEvents.SpeechStarted, () => {
+        log.info(`🎤 Deepgram detected SPEECH START for ${username}`);
+      });
+
+      connection.on(LiveTranscriptionEvents.UtteranceEnd, () => {
+        log.info(`🔚 Deepgram detected UTTERANCE END for ${username}`);
       });
 
       connection.on(LiveTranscriptionEvents.Close, () => {
-        log.info(`Transcription connection closed for ${username}`);
+        log.info(`Deepgram connection closed for ${username}`);
+        if (keepaliveInterval) clearInterval(keepaliveInterval);
         this.activeConnections.delete(userId);
         this.emit('connectionClosed', { userId, username });
       });

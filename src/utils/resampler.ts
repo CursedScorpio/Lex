@@ -37,7 +37,7 @@ export class AudioResampler {
       bitDepth: 16, // 16-bit PCM
     };
 
-    log.info('Audio resampler initialized', this.config);
+    log.info('Audio resampler initialized with 5x volume boost', this.config);
   }
 
   /**
@@ -55,6 +55,7 @@ export class AudioResampler {
           '-ar', this.config.inputSampleRate.toString(), // Input sample rate
           '-ac', this.config.inputChannels.toString(), // Input channels
           '-i', '-', // Input from stdin
+          '-filter:a', 'volume=5.0', // Boost volume 5x for Deepgram recognition
           '-f', 's16le', // Output format
           '-ar', this.config.outputSampleRate.toString(), // Output sample rate
           '-ac', this.config.outputChannels.toString(), // Output channels: mono

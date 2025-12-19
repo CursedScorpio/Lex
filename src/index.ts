@@ -48,6 +48,9 @@ class SmartSentinelBot {
       log.info(`Bot logged in as ${this.client.user?.tag}`);
       this.isReady = true;
 
+      // FIX #1: Inject Discord client into voiceManager for username resolution
+      voiceManager.setClient(this.client);
+
       // Register slash commands
       await this.registerCommands();
 
@@ -163,18 +166,21 @@ class SmartSentinelBot {
       
       await interaction.editReply({ content: `✅ Joined **${voiceChannel.name}**! Start speaking and I'll listen.` });
       
-      // Say hello in voice channel
-      const greeting = config.bot.language === 'moroccan' 
-        ? 'السلام عليكم! أنا ليكس. نتكلم معاك بالدارجة المغربية'
-        : `Hello! I'm ${config.bot.name}. I'm ready to chat!`;
-      
-      try {
-        log.info('Sending greeting', { language: config.bot.language });
-        const audioBuffer = await cartesiaService.generateSpeechOpus(greeting, config.bot.language);
-        await voiceManager.playAudio(voiceChannel.guild.id, audioBuffer);
-      } catch (error) {
-        log.error('Failed to send greeting', error);
-      }
+      // FIX #2: Delay greeting by 6 seconds to prevent Discord audio cutoff
+      // Discord connection needs time to fully stabilize (especially for UDP)
+      setTimeout(async () => {
+        try {
+          const greeting = config.bot.language === 'moroccan' 
+            ? 'السلام عليكم! أنا ليكس. نتكلم معاك بالدارجة المغربية'
+            : `Hello! I'm ${config.bot.name}. I'm ready to chat!`;
+          
+          log.info('Sending greeting (after 6s delay)', { language: config.bot.language });
+          const ttsOutput = await cartesiaService.generateSpeech(greeting, config.bot.language);
+          await voiceManager.playAudio(voiceChannel.guild.id, ttsOutput.audioStream);
+        } catch (error) {
+          log.error('Failed to send greeting', error);
+        }
+      }, 6000);
       
       log.info('Join command completed successfully');
     } catch (error) {
@@ -233,9 +239,21 @@ class SmartSentinelBot {
    */
   private async handleTranscription(result: TranscriptionResult): Promise<void> {
     try {
-      const { userId, username, text, language } = result;
+      const { userId, username, text, language, isFinal } = result;
       
       log.info('Transcription received', { username, text, language });
+
+      // CRITICAL FILTER: Only respond to FINAL transcripts (ignore interim)
+      if (!isFinal) {
+        log.debug('Skipping interim transcript', { text });
+        return;
+      }
+
+      // CRITICAL FILTER: Skip empty transcripts (breathing, silence)
+      if (!text || text.trim().length === 0) {
+        log.debug('Skipping empty transcript');
+        return;
+      }
 
       // Find guild ID (simplified - in production, track this properly)
       const guildId = voiceManager.getActiveGuildIds()[0];
@@ -258,7 +276,7 @@ class SmartSentinelBot {
       const decision = logicGate.shouldRespond(message, guildId, 'message');
 
       if (!decision.shouldRespond) {
-        log.debug('Not responding', { reason: decision.reason });
+        log.info('Not responding', { reason: decision.reason, text: message.text });
         return;
       }
 
@@ -299,15 +317,15 @@ class SmartSentinelBot {
       log.info('LLM response generated', { text: llmResponse.text });
 
       // Generate speech with TTS
-      const ttsStream = await cartesiaService.generateSpeechOpus(
+      const ttsOutput = await cartesiaService.generateSpeech(
         llmResponse.text,
         llmResponse.language
       );
 
-      metricsTracker.recordTTS(35, llmResponse.text.length * 100); // Estimated
+      metricsTracker.recordTTS(ttsOutput.latencyMs, llmResponse.text.length * 100); // Estimated
 
       // Play audio in voice channel
-      await voiceManager.playAudio(guildId, ttsStream);
+      await voiceManager.playAudio(guildId, ttsOutput.audioStream);
 
       const totalLatency = Date.now() - startTime;
       metricsTracker.recordPipeline(totalLatency);

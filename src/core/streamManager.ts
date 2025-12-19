@@ -43,29 +43,23 @@ export class StreamManager extends EventEmitter {
 
       log.info(`Creating audio pipeline for ${username} (${userId})`);
 
-      // Create audio resampler
-      const resampler = new AudioResampler();
-      const fullPipeline = resampler.createFullPipeline();
+      // OPUS BYPASS MODE - Send raw Discord Opus directly to Deepgram
+      // No decoding, no resampling, no VAD - zero processing!
+      log.info('🚀 OPUS BYPASS MODE - Raw Discord Opus → Deepgram (zero transcoding)');
 
-      // Apply VAD filtering
-      const vadStream = this.vad.createVADStream();
-
-      // Chain: Opus Stream → Decoder+Resampler → VAD → Deepgram
-      opusStream.pipe(fullPipeline).pipe(vadStream);
-
-      // Create Deepgram connection
+      // Create Deepgram connection with raw Opus stream
       const deepgramConnection = await deepgramService.createUserTranscription(
         userId,
         username,
-        vadStream
+        opusStream  // Send RAW Opus packets directly!
       );
 
       const pipeline: AudioPipeline = {
         userId,
         username,
         audioStream: opusStream as any,
-        vadStream,
-        resampledStream: fullPipeline,
+        vadStream: null as any, // Not used in Opus bypass mode
+        resampledStream: null as any, // Not used in Opus bypass mode
         deepgramConnection,
         isActive: true,
         createdAt: Date.now(),
@@ -73,19 +67,15 @@ export class StreamManager extends EventEmitter {
 
       this.activePipelines.set(userId, pipeline);
 
-      log.info(`Audio pipeline created for ${username}`, {
+      log.info(`Audio pipeline created for ${username} (Opus bypass)`, {
         userId,
+        format: 'Raw Opus 48kHz stereo',
         pipelineCount: this.activePipelines.size,
       });
 
-      // Handle pipeline errors
-      vadStream.on('error', (error) => {
-        log.error(`VAD stream error for ${username}`, error);
-        this.closePipeline(userId);
-      });
-
-      fullPipeline.on('error', (error) => {
-        log.error(`Resampler error for ${username}`, error);
+      // Handle pipeline errors (minimal - Opus bypass has no processing streams)
+      opusStream.on('error', (error) => {
+        log.error(`Opus stream error for ${username}`, error);
         this.closePipeline(userId);
       });
 

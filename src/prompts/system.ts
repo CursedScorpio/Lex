@@ -26,7 +26,14 @@ export function buildSystemPrompt(
 - Use Latin script (Darija in French/English letters) or Arabic script as appropriate
 - Examples: "labas?", "mzyan", "wach kayn", "kifash?", "hna mzyan", "wakha"
 - DO NOT use formal Standard Arabic or English unless specifically asked
-- Keep responses natural and conversational like a real Moroccan would speak`;
+- Keep responses natural and conversational like a real Moroccan would speak
+
+⚠️ **IMPORTANT - PHONETIC TRANSCRIPTION**:
+- User's speech is transcribed phonetically in English letters
+- Arabic/Darija words may appear as English-like spellings (e.g., "salam" for "سلام", "labas" for "لاباس")
+- Use context and phonetic similarity to understand the user's meaning
+- Example: "Keith halak" → "Kif halak" (How are you)
+- Respond in natural Moroccan Darija regardless of how the input looks`;
   } else {
     languageInstruction = `\n- Reply in ${userLanguage === 'multi' || userLanguage === 'unknown' ? 'the same language as the user' : userLanguage}`;
   }

@@ -53,16 +53,43 @@ export class VectorMemory {
       const tableNames = await this.db.tableNames();
       
       if (tableNames.includes(this.tableName)) {
-        this.table = await this.db.openTable(this.tableName);
-        log.info('Opened existing facts table');
-      } else {
+        try {
+          this.table = await this.db.openTable(this.tableName);
+          
+          // SCHEMA VALIDATION: Test if dimension matches by attempting a search
+          // If dimension mismatch, drop and recreate the table
+          try {
+            const testEmbedding = new Array(384).fill(0);
+            await this.table.vectorSearch(testEmbedding).limit(1).toArray();
+            log.info('Opened existing facts table (schema valid)');
+          } catch (dimError: any) {
+            if (dimError.message?.includes('dimension') || dimError.message?.includes('vector column')) {
+              log.warn('Vector dimension mismatch detected - recreating table', { error: dimError.message });
+              await this.db.dropTable(this.tableName);
+              log.info('Dropped corrupted table');
+              // Will create new table below
+              throw new Error('Recreate table');
+            } else {
+              throw dimError;
+            }
+          }
+        } catch (openError: any) {
+          if (openError.message !== 'Recreate table') {
+            throw openError;
+          }
+          // Fall through to create new table
+        }
+      }
+      
+      // Create table if it doesn't exist or was dropped
+      if (!this.table) {
         // Create table with a sample record (LanceDB requires at least one record or schema)
         const sampleRecord: Record<string, unknown> = {
           id: '_init',
           userId: '_system',
           username: 'system',
           fact: 'initialization',
-          embedding: new Array(1536).fill(0), // Dummy embedding
+          embedding: new Array(384).fill(0), // FIXED: Match Groq fallback embedding dimension (384)
           timestamp: Date.now(),
           source: 'init'
         };

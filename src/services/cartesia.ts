@@ -4,13 +4,34 @@
  */
 
 import { Cartesia } from '@cartesia/cartesia-js';
-import { Readable, PassThrough } from 'stream';
+import { Readable, PassThrough, Transform } from 'stream';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { TTSOutput } from '../types';
 import prism from 'prism-media';
 
 const log = logger.withContext('Cartesia');
+
+/**
+ * Convert mono PCM to stereo by duplicating samples
+ * Discord expects stereo 48kHz s16le for Raw audio
+ */
+function monoToStereo(): Transform {
+  return new Transform({
+    transform(chunk: Buffer, encoding, callback) {
+      // Ensure chunk length is even (complete 16-bit samples)
+      const validLength = chunk.length - (chunk.length % 2);
+      const stereoBuffer = Buffer.alloc(validLength * 2);
+      
+      for (let i = 0; i < validLength; i += 2) {
+        const sample = chunk.readInt16LE(i);
+        stereoBuffer.writeInt16LE(sample, i * 2); // Left channel
+        stereoBuffer.writeInt16LE(sample, i * 2 + 2); // Right channel (duplicate)
+      }
+      callback(null, stereoBuffer);
+    },
+  });
+}
 
 export interface CartesiaConfig {
   apiKey: string;
@@ -31,6 +52,7 @@ export interface CartesiaConfig {
 export class CartesiaService {
   private client: Cartesia;
   private config: CartesiaConfig;
+  private isWarmedUp: boolean = false;
 
   constructor() {
     this.config = {
@@ -47,10 +69,49 @@ export class CartesiaService {
 
     this.client = new Cartesia({ apiKey: this.config.apiKey });
     log.info('Cartesia service initialized');
+    
+    // FIX #4: Warmup connection immediately to reduce first-request latency
+    this.warmup().catch(error => {
+      log.warn('Cartesia warmup failed (non-critical)', error);
+    });
   }
 
   /**
-   * Generate speech from text
+   * Warmup Cartesia connection to reduce cold-start latency
+   */
+  private async warmup(): Promise<void> {
+    try {
+      log.info('Warming up Cartesia connection...');
+      const warmupStart = Date.now();
+      
+      // Generate a very short silent audio to initialize the connection
+      const warmupText = '.'; // Minimal text
+      await this.client.tts.bytes({
+        model_id: 'sonic-multilingual',
+        voice: {
+          mode: 'id',
+          id: this.config.voice,
+        },
+        transcript: warmupText,
+        output_format: {
+          container: this.config.outputFormat.container as any,
+          encoding: this.config.outputFormat.encoding as any,
+          sample_rate: this.config.outputFormat.sampleRate,
+        },
+        language: 'en',
+      });
+      
+      const warmupTime = Date.now() - warmupStart;
+      this.isWarmedUp = true;
+      log.info('Cartesia connection warmed up', { warmupTimeMs: warmupTime });
+    } catch (error) {
+      log.error('Failed to warm up Cartesia connection', error);
+      // Don't throw - allow bot to continue
+    }
+  }
+
+  /**
+   * Generate speech from text (STREAMING MODE for instant playback)
    */
   async generateSpeech(
     text: string,
@@ -59,7 +120,7 @@ export class CartesiaService {
     const startTime = Date.now();
 
     try {
-      log.debug('Generating speech', { text, language });
+      log.debug('Generating speech (streaming mode)', { text, language });
 
       // Select appropriate model based on language
       const model = this.selectModel(language);
@@ -80,27 +141,44 @@ export class CartesiaService {
         language: this.mapLanguageCode(language),
       });
 
-      // Create readable stream from response
-      const audioStream = new PassThrough();
+      // FIX #4: STREAMING MODE - Return stream immediately, pipe chunks as they arrive
+      const monoStream = new PassThrough();
+      const audioStream = monoStream.pipe(monoToStereo());
       
-      // Convert async iterator to stream
+      // Start background streaming process (non-blocking)
       (async () => {
         try {
-          for await (const chunk of response) {
-            audioStream.write(Buffer.from(chunk));
+          // Handle response - in v1.3+ bytes() returns ArrayBuffer directly
+          if (response instanceof ArrayBuffer) {
+            monoStream.write(Buffer.from(response));
+            monoStream.end();
+          } else if (typeof response === 'object' && Symbol.asyncIterator in response) {
+            // STREAMING: Write chunks as they arrive (instant playback!)
+            let totalBytes = 0;
+            for await (const chunk of response as any) {
+              const buffer = Buffer.from(chunk);
+              monoStream.write(buffer);
+              totalBytes += buffer.length;
+            }
+            monoStream.end();
+            log.debug('Streaming complete', { totalBytes });
+          } else {
+            // Assume it's a buffer or similar
+            monoStream.write(Buffer.from(response as any));
+            monoStream.end();
           }
-          audioStream.end();
         } catch (error) {
           log.error('Error streaming TTS audio', error);
-          audioStream.destroy(error as Error);
+          monoStream.destroy(error as Error);
         }
       })();
 
       const latencyMs = Date.now() - startTime;
 
-      log.info('Speech generated', {
+      log.info('Speech stream ready (streaming mode)', {
         latencyMs,
         textLength: text.length,
+        format: 'pcm_s16le stereo',
       });
 
       return {
@@ -170,8 +248,15 @@ export class CartesiaService {
         language: this.mapLanguageCode(language),
       });
 
-      for await (const chunk of response) {
-        yield Buffer.from(chunk);
+      // Handle response - in v1.3+ bytes() returns ArrayBuffer directly
+      if (response instanceof ArrayBuffer) {
+        yield Buffer.from(response);
+      } else if (typeof response === 'object' && Symbol.asyncIterator in response) {
+        for await (const chunk of response as any) {
+          yield Buffer.from(chunk);
+        }
+      } else {
+        yield Buffer.from(response as any);
       }
 
       log.debug('Streaming speech completed');

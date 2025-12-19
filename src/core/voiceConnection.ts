@@ -30,6 +30,7 @@ const log = logger.withContext('VoiceManager');
 export class VoiceManager extends EventEmitter {
   private connections: Map<string, VoiceStateType> = new Map();
   private audioPlayer: AudioPlayer;
+  private client: any = null; // Discord client for username resolution
 
   constructor() {
     super();
@@ -39,19 +40,46 @@ export class VoiceManager extends EventEmitter {
   }
 
   /**
+   * Set Discord client for username resolution (FIX #1)
+   */
+  setClient(client: any): void {
+    this.client = client;
+    log.debug('Discord client set for username resolution');
+  }
+
+  /**
    * Setup audio player event handlers
    */
   private setupAudioPlayer(): void {
     this.audioPlayer.on(AudioPlayerStatus.Playing, () => {
-      log.debug('Audio playback started');
+      log.info('Audio playback started - user should hear audio now');
     });
 
     this.audioPlayer.on(AudioPlayerStatus.Idle, () => {
-      log.debug('Audio playback finished');
+      log.info('Audio playback finished');
+    });
+
+    this.audioPlayer.on(AudioPlayerStatus.Paused, () => {
+      log.warn('Audio playback paused unexpectedly');
+    });
+
+    this.audioPlayer.on(AudioPlayerStatus.Buffering, () => {
+      log.info('Audio buffering...');
+    });
+
+    this.audioPlayer.on(AudioPlayerStatus.AutoPaused, () => {
+      log.warn('Audio auto-paused');
     });
 
     this.audioPlayer.on('error', (error) => {
       log.error('Audio player error', error);
+    });
+
+    this.audioPlayer.on('stateChange', (oldState, newState) => {
+      log.info('Audio player state changed', {
+        from: oldState.status,
+        to: newState.status,
+      });
     });
   }
 
@@ -216,8 +244,16 @@ export class VoiceManager extends EventEmitter {
       // Check if pipeline exists
       if (!streamManager.hasPipeline(userId)) {
         try {
-          // Get username (you'd need to fetch from Discord client)
-          const username = `User_${userId.slice(0, 6)}`;
+          // FIX #1: Get real Discord username/displayName
+          let username = `User_${userId.slice(0, 6)}`; // Fallback
+          try {
+            const guild = this.client?.guilds.cache.get(guildId);
+            const member = guild ? await guild.members.fetch(userId) : null;
+            username = member?.displayName || member?.user.username || username;
+            log.debug('Resolved username', { userId, username });
+          } catch (nameError) {
+            log.warn('Failed to resolve username, using fallback', { userId });
+          }
 
           // Subscribe to user's audio stream
           log.debug('Subscribing to user audio stream', { userId });
@@ -285,12 +321,23 @@ export class VoiceManager extends EventEmitter {
 
     try {
       const resource = createAudioResource(audioStream, {
-        inputType: StreamType.Opus,
+        inputType: StreamType.Raw, // Force Raw PCM format (48kHz 16-bit stereo from Cartesia)
+      });
+
+      log.info('Created audio resource', {
+        guildId,
+        inputType: 'Raw',
+        hasVolume: resource.volume !== undefined,
       });
 
       this.audioPlayer.play(resource);
 
-      log.info('Playing audio', { guildId });
+      log.info('Playing audio - submitted to player', { 
+        guildId,
+        playerState: this.audioPlayer.state.status,
+        connectionState: voiceState.connection.state.status,
+      });
+      
       this.emit('audioPlaying', { guildId });
     } catch (error) {
       log.error('Failed to play audio', error);

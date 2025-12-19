@@ -42,50 +42,33 @@ export class LogicGate {
 
   /**
    * Main decision function: Should the bot respond?
+   * STRESS TEST MODE: Respond to everything!
    */
   shouldRespond(
     message: Message,
     guildId: string,
     event?: 'join' | 'message'
   ): LogicGateResult {
-    // Rule 1: Direct mention (highest priority)
-    const mentionResult = this.checkDirectMention(message);
-    if (mentionResult.shouldRespond) {
-      return mentionResult;
-    }
-
-    // Rule 2: User joined (with cooldown)
-    if (event === 'join') {
-      return this.checkJoinEvent(guildId, message.userId);
-    }
-
-    // Rule 3: Question with silence (contextual trigger)
-    const questionResult = this.checkQuestion(message, guildId);
-    if (questionResult.shouldRespond) {
-      return questionResult;
-    }
-
-    // Rule 4: Ignore short utterances
-    if (this.isIgnoredUtterance(message.text)) {
+    // STRESS TEST: Reply to EVERYTHING with text length > 2
+    // No filtering, no question check, no mention check, no silence check
+    if (message.text.trim().length > 2) {
+      log.info('STRESS TEST MODE - Responding to all messages', { 
+        text: message.text,
+        length: message.text.length 
+      });
       return {
-        shouldRespond: false,
-        reason: 'Short utterance/filler word',
+        shouldRespond: true,
+        reason: 'STRESS TEST: Respond to everything',
         confidence: 1.0,
-        triggeredBy: 'none',
+        triggeredBy: 'all',
       };
     }
 
-    // Rule 5: Contextual conversation (experimental - can be tuned)
-    const contextResult = this.checkContextual(message, guildId);
-    if (contextResult.shouldRespond) {
-      return contextResult;
-    }
-
-    // Default: Don't respond
+    // Only skip extremely short text
     return {
       shouldRespond: false,
-      reason: 'No trigger conditions met',
-      confidence: 0.5,
+      reason: 'Text too short (<=2 chars)',
+      confidence: 1.0,
       triggeredBy: 'none',
     };
   }
@@ -96,6 +79,8 @@ export class LogicGate {
   private checkDirectMention(message: Message): LogicGateResult {
     const text = message.text.toLowerCase();
     const botNameMentioned = text.includes(this.botName);
+    
+    log.debug('Checking mention', { text, botName: this.botName, mentioned: botNameMentioned });
     
     if (botNameMentioned) {
       log.info('Direct mention detected', { user: message.username });
@@ -143,10 +128,12 @@ export class LogicGate {
   }
 
   /**
-   * Rule 3: Check if message is a question with silence
+   * Rule 3: Check if message is a question
    */
   private checkQuestion(message: Message, guildId: string): LogicGateResult {
     const isQuestion = this.isQuestion(message.text);
+    
+    log.debug('Checking question', { text: message.text, isQuestion });
     
     if (!isQuestion) {
       return {
@@ -157,25 +144,13 @@ export class LogicGate {
       };
     }
 
-    // Check if there's been silence after the question
-    const silenceDuration = config.audio.silenceDurationMs;
-    const hasSilence = conversationHistory.hasSilenceFor(guildId, silenceDuration);
-
-    if (hasSilence) {
-      log.info('Question with silence detected', { user: message.username });
-      return {
-        shouldRespond: true,
-        reason: 'Question followed by silence',
-        confidence: 0.75,
-        triggeredBy: 'question',
-      };
-    }
-
+    // Questions always trigger a response (removed silence requirement for better responsiveness)
+    log.info('Question detected', { user: message.username, text: message.text });
     return {
-      shouldRespond: false,
-      reason: 'Question without sufficient silence',
-      confidence: 0.3,
-      triggeredBy: 'none',
+      shouldRespond: true,
+      reason: 'Question detected',
+      confidence: 0.85,
+      triggeredBy: 'question',
     };
   }
 
